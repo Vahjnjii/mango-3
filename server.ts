@@ -52,63 +52,97 @@ function formatSRTTime(seconds: number): string {
   return `${pad(h, 2)}:${pad(m, 2)}:${pad(s, 2)},${pad(ms, 3)}`;
 }
 
-async function renderVideoHeadless(projectId: string, script: string, originalScript: string, scenes: any[], audioUrl: string) {
+async function renderVideoFFmpeg(projectId: string, script: string, originalScript: string, scenes: any[], audioUrl: string) {
   const db = loadDB();
-  db[projectId] = { id: projectId, script, originalScript, scenes, audioUrl, status: "rendering", progress: 5, statusText: "Launching headless hyper-render...", createdAt: Date.now() };
+  db[projectId] = { id: projectId, script, originalScript, scenes, audioUrl, status: "rendering", progress: 5, statusText: "Preparing assets...", createdAt: Date.now() };
   saveDB(db);
 
-  let browser;
   try {
-    browser = await puppeteer.launch({
-      headless: true, // "new" is default now in newer puppeteer
-      args: [
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--autoplay-policy=no-user-gesture-required',
-        '--disable-gpu',
-        '--disable-software-rasterizer'
-      ]
-    });
-    const page = await browser.newPage();
+    const workDir = path.join(tmpDir, `proj_${projectId}`);
+    if (!fs.existsSync(workDir)) fs.mkdirSync(workDir);
+
+    const audioPath = path.join(workDir, "audio.wav");
+    await saveFileFromSource(audioUrl, audioPath);
+
+    let filterGraph = "";
+    let concatInputs = "";
     
-    // Pass logs to backend
-    page.on('console', msg => console.log('Headless Render Log:', msg.text()));
-    page.on('pageerror', err => console.error('Headless Render Page Error:', err));
-    page.on('requestfailed', request => console.error('Headless Render Failed Request:', request.url(), request.failure()?.errorText));
+    // Process image inputs
+    for (let i = 0; i < scenes.length; i++) {
+        const sc = scenes[i];
+        const imgPath = path.join(workDir, `img_${i}.jpg`);
+        await saveFileFromSource(sc.imageUrl, imgPath);
+        
+        const nextTs = i < scenes.length - 1 ? scenes[i+1].timestamp : sc.timestamp + 6; 
+        const durationSec = nextTs - sc.timestamp;
+        const frames = Math.max(1, Math.ceil(durationSec * 30));
+        
+        const zSpeed = 0.1 / frames;
+        filterGraph += `[${i}:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,zoompan=z='min(zoom+${zSpeed.toFixed(5)},1.5)':d=${frames}:s=1080x1920:fps=30[v${i}]; `;
+        concatInputs += `[v${i}]`;
+    }
+    
+    filterGraph += `${concatInputs}concat=n=${scenes.length}:v=1:a=0,format=yuv420p[vout]`;
 
-    await page.exposeFunction('onRenderComplete', async () => {
-      console.log(`[Project ${projectId}] Headless render complete!`);
-      const finalDb = loadDB();
-      if (finalDb[projectId]) {
-        finalDb[projectId].status = "ready";
-        finalDb[projectId].progress = 100;
-        finalDb[projectId].statusText = "Completed!";
-        finalDb[projectId].videoUrl = `/api/video/download?projectId=${projectId}`;
-        saveDB(finalDb);
-      }
-      await browser?.close();
-    });
+    const outPath = path.join(tmpDir, `project_${projectId}_output.mp4`);
 
-    await page.exposeFunction('onRenderError', async (err: string) => {
-      console.error(`[Project ${projectId}] Headless render error:`, err);
-      const finalDb = loadDB();
-      if (finalDb[projectId]) {
-        finalDb[projectId].status = "failed";
-        finalDb[projectId].progress = 0;
-        finalDb[projectId].statusText = `Render failed: ${err}`;
-        saveDB(finalDb);
-      }
-      await browser?.close();
-    });
+    const finalDb = loadDB();
+    finalDb[projectId].statusText = "Rendering MP4 in Cloud...";
+    finalDb[projectId].progress = 40;
+    saveDB(finalDb);
 
-    // Navigate to local headless recorder process
-    const port = process.env.PORT || 3000;
-    await page.goto(`http://localhost:${port}/?headless-record=${projectId}`, { waitUntil: 'networkidle0', timeout: 0 });
+    let cmd = ffmpeg();
+    for (let i = 0; i < scenes.length; i++) {
+        cmd = cmd.input(path.join(workDir, `img_${i}.jpg`));
+    }
+    cmd = cmd.input(audioPath);
+
+    cmd.complexFilter(filterGraph, ['vout'])
+        .outputOptions([
+            "-map [vout]",
+            `-map ${scenes.length}:a`,
+            "-c:v libx264",
+            "-preset fast",
+            "-crf 23",
+            "-movflags +faststart",
+            "-c:a aac",
+            "-b:a 128k",
+            "-shortest"
+        ])
+        .on('progress', (prog) => {
+            const percent = prog.percent ? Math.floor(prog.percent) : 50;
+            const currentDb = loadDB();
+            if(currentDb[projectId]) {
+                currentDb[projectId].progress = 40 + Math.floor(percent * 0.5);
+                currentDb[projectId].statusText = `Encoding: ${currentDb[projectId].progress}%`;
+                saveDB(currentDb);
+            }
+        })
+        .on('end', () => {
+            const currentDb = loadDB();
+            if(currentDb[projectId]) {
+                currentDb[projectId].status = "ready";
+                currentDb[projectId].statusText = "Completed!";
+                currentDb[projectId].progress = 100;
+                currentDb[projectId].videoUrl = `/api/video/download?projectId=${projectId}`;
+                saveDB(currentDb);
+            }
+            fs.rmSync(workDir, { recursive: true, force: true });
+        })
+        .on('error', (err) => {
+            console.error("FFmpeg Error:", err);
+            const currentDb = loadDB();
+            if(currentDb[projectId]) {
+                currentDb[projectId].status = "failed";
+                currentDb[projectId].statusText = `Render failed: ${err.message}`;
+                saveDB(currentDb);
+            }
+            fs.rmSync(workDir, { recursive: true, force: true });
+        })
+        .save(outPath);
 
   } catch (err: any) {
-    console.error("Puppeteer launch failed:", err);
-    if (browser) await browser.close();
+    console.error("Backend render failed:", err);
     const finalDb = loadDB();
     if (finalDb[projectId]) {
       finalDb[projectId].status = "failed";
@@ -161,7 +195,7 @@ async function startServer() {
     if (!projectId || !scenes || !audioUrl) {
       return res.status(400).json({ error: "Missing required fields" });
     }
-    renderVideoHeadless(projectId, script, originalScript, scenes, audioUrl);
+    renderVideoFFmpeg(projectId, script, originalScript, scenes, audioUrl);
     return res.json({ success: true, status: "rendering", projectId });
   });
 
