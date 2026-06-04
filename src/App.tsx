@@ -818,91 +818,16 @@ jobs:
     }
   }, []);
 
-  // Poll rendering projects in the background cleanly across page sessions
+  // Clean up any stale rendering projects since rendering is fully local and synchronous now
   useEffect(() => {
-    const renderingProjects = dbProjects.filter(p => p.status === 'rendering');
-    if (renderingProjects.length === 0) return;
-
-    const interval = setInterval(async () => {
-      let changed = false;
-      const updatedProjects = await Promise.all(dbProjects.map(async (p) => {
-        if (p.status === 'rendering') {
-          try {
-            const resp = await fetch(`/api/video/status?projectId=${p.id}`);
-            if (resp.ok) {
-              const data = await resp.json();
-              
-              // Synchronise real-time rendering states for active active project selection
-              if (p.id === selectedProjectId) {
-                setRenderProgress(data.progress || 0);
-                setStatus(data.statusText || 'Rendering...');
-              }
-
-              if (data.status === 'ready') {
-                changed = true;
-
-                // Sync status to local IndexedDB store
-                try {
-                  const db = await openProjectDB();
-                  const tx = db.transaction(STORE_NAME, "readwrite");
-                  const store = tx.objectStore(STORE_NAME);
-                  const dbReq = store.get(p.id);
-                  dbReq.onsuccess = () => {
-                    const existing = dbReq.result;
-                    if (existing) {
-                      existing.status = 'ready';
-                      existing.videoUrl = data.videoUrl;
-                      
-                      // Perform save in New connection scope if current one is finished
-                      try {
-                        const saveTx = db.transaction(STORE_NAME, "readwrite");
-                        saveTx.objectStore(STORE_NAME).put(existing);
-                      } catch (e) {
-                        // Fallback to full project save if needed
-                        saveLocalProject(existing);
-                      }
-                    }
-                  };
-                } catch (dbErr) {
-                  console.warn("Could not sync IndexedDB on ready:", dbErr);
-                }
-
-                // If currently selected, trigger prompt download
-                if (p.id === selectedProjectId) {
-                  setIsRenderingMP4(false);
-                }
-
-                return { ...p, status: 'ready', videoUrl: data.videoUrl };
-              } else if (data.status === 'failed') {
-                changed = true;
-                if (p.id === selectedProjectId) {
-                  setIsRenderingMP4(false);
-                  setStatus("Render failed.");
-                }
-                return { ...p, status: 'ready' }; // clean state so they can click render again
-              }
-            } else if (resp.status === 404) {
-              // The backend doesn't know about this project yet.
-              // We should mark it as ready if the user is not actively generating it.
-              if (p.id !== selectedProjectId || (!isGenerating && !isRenderingMP4)) {
-                 changed = true;
-                 if (p.id === selectedProjectId) setIsRenderingMP4(false);
-                 return { ...p, status: 'ready' };
-              }
-            }
-          } catch (e) {
-            console.warn("Error polling status for project", p.id, e);
-          }
-        }
-        return p;
-      }));
-
-      if (changed) {
-        setDbProjects(updatedProjects as Project[]);
-      }
-    }, 2000);
-
-    return () => clearInterval(interval);
+    const staleLocals = dbProjects.filter(p => p.status === 'rendering' && p.id !== selectedProjectId);
+    if (staleLocals.length > 0) {
+      setDbProjects(prev => prev.map(p => p.status === 'rendering' && p.id !== selectedProjectId ? { ...p, status: 'ready' } : p));
+      staleLocals.forEach(async p => {
+         p.status = 'ready';
+         await saveLocalProject(p);
+      });
+    }
   }, [dbProjects, selectedProjectId]);
 
   const handleLoginWithToken = async (e: FormEvent) => {
@@ -1218,94 +1143,159 @@ jobs:
     const projectId = selectedProjectId || `p-${Date.now()}`;
     setIsRenderingMP4(true);
     setRenderProgress(0);
-    setStatus('Dispatching task to backend rendering server...');
+    setStatus('Initializing ultra-fast local render engine...');
 
     try {
       handleStop();
-
-      // Convert audio blob to base64
-      let audioBase64 = audioUrl;
-      if (audioUrl && audioUrl.startsWith('blob:')) {
-        try {
-          const resp = await fetch(audioUrl);
-          const audioBlob = await resp.blob();
-          audioBase64 = await new Promise((resolve) => {
-             const reader = new FileReader();
-             reader.onloadend = () => resolve(reader.result as string);
-             reader.readAsDataURL(audioBlob);
-          });
-        } catch(e) {
-          console.warn("Failed audio conversion", e);
-        }
-      }
-
-      // Convert image blobs to base64
-      const backendScenes = await Promise.all(scenes.map(async (sc) => {
-        let scImageUrl = sc.imageUrl;
-        if (scImageUrl && scImageUrl.startsWith('blob:')) {
-           try {
-             const scResp = await fetch(scImageUrl);
-             const scBlob = await scResp.blob();
-             scImageUrl = await new Promise((resolve) => {
-                const reader = new FileReader();
-                reader.onloadend = () => resolve(reader.result as string);
-                reader.readAsDataURL(scBlob);
-             });
-           } catch(e) {
-             console.warn("Failed to convert blob to base64", e);
-           }
-        }
-        return {
-          ...sc,
-          imageUrl: scImageUrl,
-          blob: undefined // strip blob object
-        };
-      }));
-
-      const payload = {
-        projectId,
-        script: script || originalScript || "My Project Script",
-        originalScript,
-        scenes: backendScenes,
-        audioUrl: audioBase64
-      };
-
-      const res = await fetch('/api/video/render-backend', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
       
-      if (!res.ok) {
-        throw new Error("Failed to start backend rendering.");
+      const width = CANVAS_WIDTH;
+      const height = CANVAS_HEIGHT;
+      const fps = 30;
+
+      setStatus("Decoding majestic audio layers...");
+      const audioResp = await fetch(audioUrl);
+      const audioBuf = await audioResp.arrayBuffer();
+      const tempAudioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
+      const decodedVoice = await tempAudioCtx.decodeAudioData(audioBuf);
+      const duration = decodedVoice.duration;
+      const sampleRate = decodedVoice.sampleRate;
+
+      const offlineCtx = new window.OfflineAudioContext(1, Math.ceil(duration * sampleRate), sampleRate);
+      const voiceSource = offlineCtx.createBufferSource();
+      voiceSource.buffer = decodedVoice;
+      voiceSource.connect(offlineCtx.destination);
+      voiceSource.start(0);
+
+      const renderedAudio = await offlineCtx.startRendering();
+      const pcmData = renderedAudio.getChannelData(0);
+
+      const muxer = new Mp4Muxer.Muxer({
+          target: new Mp4Muxer.ArrayBufferTarget(),
+          video: { codec: 'avc', width, height },
+          audio: { codec: 'aac', numberOfChannels: 1, sampleRate },
+          fastStart: 'in-memory'
+      });
+
+      const videoEncoder = new window.VideoEncoder({
+          output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+          error: (e) => console.error('VideoEncoder error', e)
+      });
+      videoEncoder.configure({ codec: 'avc1.42002A', width, height, bitrate: 5000000, framerate: fps });
+
+      const audioEncoder = new window.AudioEncoder({
+          output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
+          error: (e) => console.error('AudioEncoder error', e)
+      });
+      audioEncoder.configure({ codec: 'mp4a.40.2', sampleRate, numberOfChannels: 1, bitrate: 128000 });
+
+      setStatus("Pre-caching visual assets...");
+      const loadedImages: Record<string, HTMLImageElement> = {};
+      for (const sc of scenes) {
+          if (sc.imageUrl && !loadedImages[sc.imageUrl]) {
+              const img = new Image();
+              img.crossOrigin = "anonymous";
+              img.src = sc.imageUrl;
+              await new Promise<void>(resolve => {
+                  img.onload = () => resolve();
+                  img.onerror = () => resolve();
+              });
+              loadedImages[sc.imageUrl] = img;
+          }
       }
 
-      // Pre-emptively add/update to local DB so polling works instantly
+      setStatus("Forging cinematic frames at hyper-speed...");
+      const offscreenCanvas = document.createElement("canvas");
+      offscreenCanvas.width = width;
+      offscreenCanvas.height = height;
+      const ctx = offscreenCanvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) throw new Error("No 2d context for offline canvas");
+
+      const totalFrames = Math.ceil(duration * fps);
+      // Create local particles array to prevent polluting the UI renderer
+      const offlineParticles: CinematicParticle[] = initParticles();
+
+      for (let fIdx = 0; fIdx < totalFrames; fIdx++) {
+          const timeOffset = fIdx / fps;
+          const timeMs = timeOffset * 1000;
+          
+          Object.assign(imageElementRef, { current: null }); // mock ref 
+          
+          renderFrame(
+            ctx,
+            width,
+            height,
+            timeMs,
+            timeOffset,
+            duration,
+            scenes,
+            loadedImages,
+            null,
+            offlineParticles,
+            true, // isPlaying
+            false // isGenerating
+          );
+          
+          const videoFrame = new window.VideoFrame(offscreenCanvas, { timestamp: timeOffset * 1e6 });
+          videoEncoder.encode(videoFrame);
+          videoFrame.close();
+          
+          if (fIdx % 15 === 0) {
+              const prog = Math.floor((fIdx / totalFrames) * 100);
+              setStatus(`Forging Video: ${prog}%`);
+              setRenderProgress(prog);
+              await new Promise(r => requestAnimationFrame(r)); // Yield to prevent UI locking
+          }
+      }
+
+      setStatus("Multiplexing master tracks...");
+      const samplesPerFrame = sampleRate * 0.1;
+      let offset = 0;
+      while (offset < pcmData.length) {
+          const end = Math.min(offset + samplesPerFrame, pcmData.length);
+          const sub = pcmData.subarray(offset, end);
+          if (sub.length === 0) break;
+          const audioData = new window.AudioData({
+              format: 'f32-planar', sampleRate, numberOfFrames: sub.length, numberOfChannels: 1, timestamp: (offset / sampleRate) * 1e6, data: sub
+          });
+          audioEncoder.encode(audioData);
+          audioData.close();
+          offset += sub.length;
+      }
+
+      await videoEncoder.flush();
+      await audioEncoder.flush();
+      muxer.finalize();
+      
+      const buffer = muxer.target.buffer;
+      const blob = new Blob([buffer], { type: 'video/mp4' });
+      const finalUrl = URL.createObjectURL(blob);
+
+      // Save instantly to IndexedDB without backend
       await saveLocalProject({
           id: projectId,
-          script: payload.script,
+          script: script || originalScript || "My Project Script",
           originalScript,
-          scenes: backendScenes, // base64 payload is saved locally
-          createdAt: Date.now(),
-          status: 'rendering'
+          scenes: scenes, 
+          audioUrl: audioUrl,
+          videoUrl: finalUrl,
+          createdAt: Date.now(), // IndexedDB keeps timestamps as number, ok!
+          status: 'ready'
       });
 
       setDbProjects(prev => {
-        const exists = prev.find(p => p.id === projectId);
-        if (exists) {
-          return prev.map(p => p.id === projectId ? { ...p, status: 'rendering', progress: 0 } : p);
-        }
-        return [{ id: projectId, script: payload.script, status: 'rendering', progress: 0, createdAt: Date.now() }, ...prev];
+        const pList = [...prev];
+        const existIdx = pList.findIndex(p => p.id === projectId);
+        const proj: Project = { id: projectId, script: script || originalScript, status: 'ready', videoUrl: finalUrl, createdAt: new Date(), userId: 'local' };
+        if (existIdx >= 0) pList[existIdx] = proj; else pList.unshift(proj);
+        return pList;
       });
 
-      setStatus("Rendering sent to background! You can safely close or switch tabs.");
-      
-      // Auto-trigger the polling if not already running
-      // The useEffect with setInterval already watches dbProjects status === 'rendering'!
-      
+      setStatus("Render complete! Video ready to download.");
+      setRenderProgress(100);
+
     } catch (err: any) {
-      console.error("Backend dispatch failed:", err);
-      setStatus("Render dispatch failed: " + err.message);
+      console.error("Local render failed:", err);
+      setStatus("Render failed: " + err.message);
     } finally {
       setIsRenderingMP4(false);
     }
